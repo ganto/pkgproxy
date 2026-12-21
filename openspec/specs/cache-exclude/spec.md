@@ -1,3 +1,7 @@
+## Purpose
+
+Control which upstream files pkgproxy caches per repository, using a wildcard suffix to cache everything and an exclude list for files that must always be fetched fresh.
+
 ## Requirements
 
 ### Requirement: Wildcard suffix caches all files

@@ -1,4 +1,8 @@
-## ADDED Requirements
+## Purpose
+
+Define how pkgproxy determines the host address it listens on, resolved from CLI flag, then environment variable, then a built-in default.
+
+## Requirements
 
 ### Requirement: Listen host is resolved from flag, then env var, then default
 The `serve` subcommand SHALL resolve the listen host using the following ordered precedence, with each step producing the value used by the HTTP server's listen socket:
