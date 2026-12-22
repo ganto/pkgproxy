@@ -1,3 +1,7 @@
+## Purpose
+
+Publish pkgproxy container images for multiple CPU architectures so the proxy runs natively on common server and edge platforms.
+
 ## Requirements
 
 ### Requirement: Container images are built for multiple platforms

@@ -1,3 +1,7 @@
+## Purpose
+
+Expose build metadata (version, commit, Go version, build date) through a `version` subcommand and startup logging, injected at build time via the Makefile.
+
 ## Requirements
 
 ### Requirement: `pkgproxy version` subcommand prints build metadata

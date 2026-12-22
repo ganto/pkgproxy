@@ -38,18 +38,18 @@ pre-commit run codespell --all-files
 
 ## OpenSpec
 
-Run openspec commands via npx, but first source nvm:
-
-```bash
-bash -c 'source ~/.config/bash/rc.d/nvm.sh && npx openspec <command>'
-```
+OpenSpec is installed system-wide; run it directly as `openspec <command>`.
 
 Common commands:
 ```bash
-bash -c 'source ~/.config/bash/rc.d/nvm.sh && npx openspec new change "<name>"'
-bash -c 'source ~/.config/bash/rc.d/nvm.sh && npx openspec status --change "<name>" --json'
-bash -c 'source ~/.config/bash/rc.d/nvm.sh && npx openspec instructions <artifact> --change "<name>" --json'
+openspec new change "<name>"
+openspec status --change "<name>" --json
+openspec instructions <artifact> --change "<name>" --json
+openspec validate --all
 ```
+
+The OpenSpec skills live in `.agents/skills/`. In a fresh clone or worktree, run
+`openspec init --tools claude --scope project` once to link them into `.claude/skills/`.
 
 ## Docs
 

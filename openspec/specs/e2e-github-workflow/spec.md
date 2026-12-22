@@ -1,3 +1,7 @@
+## Purpose
+
+Run the end-to-end package manager tests in GitHub Actions on demand, with one matrix job per supported distribution and release.
+
 ## Requirements
 
 ### Requirement: GitHub Actions e2e workflow with workflow_dispatch trigger

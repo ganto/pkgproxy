@@ -1,3 +1,7 @@
+## Purpose
+
+Extend end-to-end coverage to additional Linux distributions (CentOS Stream, AlmaLinux, Rocky Linux, Ubuntu, Gentoo) so every supported package manager is verified against pkgproxy.
+
 ## Requirements
 
 ### Requirement: CentOS Stream e2e test

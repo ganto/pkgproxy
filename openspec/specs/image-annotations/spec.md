@@ -1,3 +1,7 @@
+## Purpose
+
+Ensure published OCI image manifests carry annotations that match the image labels, so registries and tools display consistent image metadata.
+
 ## Requirements
 
 ### Requirement: OCI manifest annotations are consistent with image labels

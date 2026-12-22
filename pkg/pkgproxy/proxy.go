@@ -3,8 +3,8 @@
 package pkgproxy
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -168,6 +168,11 @@ func (pp *pkgProxy) Cache(next echo.HandlerFunc) echo.HandlerFunc {
 			if !utils.Contains(allowedCacheMethods, c.Request().Method) {
 				return c.JSON(http.StatusMethodNotAllowed, map[string]string{jsonKeyMessage: fmt.Sprintf("Cache does not allow method %s\n", c.Request().Method)})
 			}
+			// Clients never need to send a body to the proxy. Reject it before
+			// serving from cache so the policy applies to cache hits as well.
+			if rejected, err := rejectRequestBody(c); rejected {
+				return err
+			}
 			repoCache = pp.upstreams[getRepoFromURI(uri)].cache
 
 			if repoCache.IsCacheCandidate(uri) {
@@ -286,15 +291,13 @@ func (pp *pkgProxy) ForwardProxy(next echo.HandlerFunc) echo.HandlerFunc {
 			return c.JSON(http.StatusMethodNotAllowed, map[string]string{jsonKeyMessage: fmt.Sprintf("Forward proxy does not allow method %s\n", c.Request().Method)})
 		}
 
-		// Buffer the request body once so it can be replayed across mirror retries and redirects.
-		var reqBody []byte
-		if clientReq.Body != nil {
-			var err error
-			reqBody, err = io.ReadAll(clientReq.Body)
-			_ = clientReq.Body.Close()
-			if err != nil {
-				return echo.NewHTTPError(http.StatusBadRequest, fmt.Sprintf("failed to read request body: %v", err)).Wrap(err)
-			}
+		// GET and HEAD requests from package managers never carry a body. Reject any
+		// request that does, so a client cannot make the proxy buffer or forward
+		// arbitrary amounts of data.
+		// The Cache middleware performs the same check; repeat it here so ForwardProxy
+		// is safe on its own.
+		if rejected, err := rejectRequestBody(c); rejected {
+			return err
 		}
 
 		repo := getRepoFromURI(clientReq.RequestURI)
@@ -308,7 +311,7 @@ func (pp *pkgProxy) ForwardProxy(next echo.HandlerFunc) echo.HandlerFunc {
 			defer cancel()
 		}
 
-		rsp, err := pp.tryMirrors(upstreamCtx, requestID(c), clientReq, repo, reqBody)
+		rsp, err := pp.tryMirrors(upstreamCtx, requestID(c), clientReq, repo)
 		if rsp != nil {
 			defer rsp.Body.Close()
 		}
@@ -339,7 +342,7 @@ func (pp *pkgProxy) ForwardProxy(next echo.HandlerFunc) echo.HandlerFunc {
 // with a nil error. A non-nil error is only returned when the last mirror attempt
 // failed at the connection level (e.g. DNS failure, refused connection) — not when
 // the server replied with a non-200 HTTP status.
-func (pp *pkgProxy) tryMirrors(ctx context.Context, rid string, req *http.Request, repo string, reqBody []byte) (*http.Response, error) {
+func (pp *pkgProxy) tryMirrors(ctx context.Context, rid string, req *http.Request, repo string) (*http.Response, error) {
 	var rsp *http.Response
 	var err error
 
@@ -372,7 +375,7 @@ func (pp *pkgProxy) tryMirrors(ctx context.Context, rid string, req *http.Reques
 				Path:     upstreamPath,
 				RawQuery: req.URL.RawQuery,
 			}
-			rsp, err = pp.forwardClientRequestToOrigin(ctx, rid, req, target, reqBody)
+			rsp, err = pp.forwardClientRequestToOrigin(ctx, rid, req, target)
 			if err != nil {
 				slog.Warn("upstream request failed", "request_id", rid, "mirror_index", i, "attempt", attempt, "error", err)
 				break // connection-level error, skip to next mirror
@@ -397,7 +400,7 @@ func (pp *pkgProxy) tryMirrors(ctx context.Context, rid string, req *http.Reques
 					break // bad redirect, skip to next mirror
 				}
 				target = location
-				rsp, err = pp.forwardClientRequestToOrigin(ctx, rid, req, target, reqBody)
+				rsp, err = pp.forwardClientRequestToOrigin(ctx, rid, req, target)
 				if err != nil {
 					slog.Warn("upstream request failed", "request_id", rid, "mirror_index", i, "attempt", attempt, "error", err)
 					break // connection-level error, skip to next mirror
@@ -426,20 +429,62 @@ func (pp *pkgProxy) tryMirrors(ctx context.Context, rid string, req *http.Reques
 	return rsp, err
 }
 
-func (pp *pkgProxy) forwardClientRequestToOrigin(ctx context.Context, rid string, req *http.Request, origin *url.URL, bodyBytes []byte) (*http.Response, error) {
+func (pp *pkgProxy) forwardClientRequestToOrigin(ctx context.Context, rid string, req *http.Request, origin *url.URL) (*http.Response, error) {
 	headers := filterHeaders(req.Header, allowedRequestHeaders)
 
 	slog.InfoContext(ctx, "upstream request", "request_id", rid, "method", req.Method, "origin", origin)
 	// Construct request to send to origin server
 	upstreamReq := (&http.Request{
-		Body:          io.NopCloser(bytes.NewReader(bodyBytes)),
+		Body:          http.NoBody,
 		Close:         req.Close,
-		ContentLength: req.ContentLength,
+		ContentLength: 0,
 		Header:        headers,
 		Method:        req.Method,
 		URL:           origin,
 	}).WithContext(ctx)
 	return pp.transport.RoundTrip(upstreamReq)
+}
+
+// errRequestBodyNotAllowed is returned by consumeEmptyRequestBody when the
+// request carries a body.
+var errRequestBodyNotAllowed = errors.New("request body not allowed")
+
+// consumeEmptyRequestBody makes sure req has no body. It returns
+// errRequestBodyNotAllowed if a body is present, or the read error if the body
+// could not be read. If the request has no declared Content-Length (e.g. chunked
+// transfer encoding), it reads and discards up to one byte of the body to find
+// out, so the body must not be read again afterwards.
+func consumeEmptyRequestBody(req *http.Request) error {
+	if req.Body == nil || req.Body == http.NoBody || req.ContentLength == 0 {
+		return nil
+	}
+	if req.ContentLength > 0 {
+		return errRequestBodyNotAllowed
+	}
+	n, err := io.ReadFull(req.Body, make([]byte, 1))
+	switch {
+	case n > 0:
+		return errRequestBodyNotAllowed
+	case errors.Is(err, io.EOF):
+		return nil
+	default:
+		return err
+	}
+}
+
+// rejectRequestBody writes a 400 response and returns true if the request
+// carries a body or its body cannot be read.
+func rejectRequestBody(c *echo.Context) (bool, error) {
+	req := c.Request()
+	err := consumeEmptyRequestBody(req)
+	switch {
+	case err == nil:
+		return false, nil
+	case errors.Is(err, errRequestBodyNotAllowed):
+		return true, c.JSON(http.StatusBadRequest, map[string]string{jsonKeyMessage: fmt.Sprintf("Proxy does not allow a request body with method %s\n", req.Method)})
+	default:
+		return true, c.JSON(http.StatusBadRequest, map[string]string{jsonKeyMessage: fmt.Sprintf("Failed to read request body: %v\n", err)})
+	}
 }
 
 // filterHeaders returns a new http.Header containing only the allowed header keys from src.
