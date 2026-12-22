@@ -4,12 +4,15 @@ package pkgproxy
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -541,6 +544,128 @@ func TestForwardProxyMethodNotAllowed(t *testing.T) {
 			assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
 		})
 	}
+}
+
+func TestForwardProxyRejectsRequestBody(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	tests := []struct {
+		name    string
+		method  string
+		body    io.Reader
+		chunked bool
+	}{
+		{name: "GET with Content-Length", method: http.MethodGet, body: strings.NewReader("payload")},
+		{name: "HEAD with Content-Length", method: http.MethodHead, body: strings.NewReader("payload")},
+		{name: "GET chunked", method: http.MethodGet, body: strings.NewReader("payload"), chunked: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pp, _ := newTestProxy(t, []string{upstream.URL + "/"})
+			app := newTestApp(pp)
+
+			req := httptest.NewRequest(tt.method, "/testrepo/path/repomd.xml", tt.body)
+			if tt.chunked {
+				req.ContentLength = -1
+			}
+			rec := httptest.NewRecorder()
+			app.ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusBadRequest, rec.Code)
+		})
+	}
+	assert.Equal(t, int32(0), upstreamHits.Load(), "requests with a body must not reach upstream")
+}
+
+func TestForwardProxyAllowsEmptyChunkedBody(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, "ok")
+	}))
+	defer upstream.Close()
+
+	pp, _ := newTestProxy(t, []string{upstream.URL + "/"})
+	app := newTestApp(pp)
+
+	req := httptest.NewRequest(http.MethodGet, "/testrepo/path/repomd.xml", strings.NewReader(""))
+	req.ContentLength = -1
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "ok", rec.Body.String())
+}
+
+func TestCacheHitRejectsRequestBody(t *testing.T) {
+	pp, cacheDir := newTestProxy(t, []string{"http://example.com/"})
+
+	cachedPath := filepath.Join(cacheDir, "testrepo", "some", "path", "package.rpm")
+	require.NoError(t, os.MkdirAll(filepath.Dir(cachedPath), 0o750))
+	require.NoError(t, os.WriteFile(cachedPath, []byte("cached-content"), 0o644))
+
+	app := newTestApp(pp)
+
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		t.Run(method, func(t *testing.T) {
+			req := httptest.NewRequest(method, "/testrepo/some/path/package.rpm", strings.NewReader("payload"))
+			rec := httptest.NewRecorder()
+			app.ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusBadRequest, rec.Code)
+			assert.NotContains(t, rec.Body.String(), "cached-content")
+		})
+	}
+}
+
+// errReader fails every read with a non-EOF error.
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, errors.New("connection reset") }
+
+func TestForwardProxyRejectsUnreadableBody(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	pp, _ := newTestProxy(t, []string{upstream.URL + "/"})
+	app := newTestApp(pp)
+
+	req := httptest.NewRequest(http.MethodGet, "/testrepo/path/repomd.xml", errReader{})
+	req.ContentLength = -1
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "connection reset")
+	assert.Equal(t, int32(0), upstreamHits.Load(), "unreadable requests must not reach upstream")
+}
+
+func TestForwardProxyWithoutCacheRejectsRequestBody(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	pp, _ := newTestProxy(t, []string{upstream.URL + "/"})
+	app := NewEcho()
+	app.Use(pp.ForwardProxy)
+
+	req := httptest.NewRequest(http.MethodGet, "/testrepo/path/repomd.xml", strings.NewReader("payload"))
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, int32(0), upstreamHits.Load(), "requests with a body must not reach upstream")
 }
 
 func TestForwardProxyNonRepoPassthrough(t *testing.T) {
