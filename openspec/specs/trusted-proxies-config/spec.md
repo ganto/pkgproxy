@@ -1,4 +1,8 @@
-## ADDED Requirements
+## Purpose
+
+Control which reverse proxies pkgproxy trusts to supply the client IP via X-Forwarded-For, disabled by default and configurable via keywords, CIDRs or IPs.
+
+## Requirements
 
 ### Requirement: Trust proxy is resolved from flag, then env var, then empty default
 The `serve` subcommand SHALL resolve the trust-proxy value using the following ordered precedence:

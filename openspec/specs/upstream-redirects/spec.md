@@ -1,3 +1,7 @@
+## Purpose
+
+Define how pkgproxy follows upstream HTTP redirects itself, with a hop limit and HTTPS downgrade protection, so clients always receive the final content directly.
+
 ## Requirements
 
 ### Requirement: Follow multi-hop upstream redirects

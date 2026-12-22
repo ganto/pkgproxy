@@ -1,3 +1,7 @@
+## Purpose
+
+Support proxying and caching Gentoo distfiles, and document the make.conf configuration clients need to use pkgproxy as their distfiles mirror.
+
 ## Requirements
 
 ### Requirement: Gentoo distfiles repository config entry

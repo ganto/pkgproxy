@@ -1,3 +1,7 @@
+## Purpose
+
+Serve an HTML landing page at the proxy root that lists configured repositories and shows ready-to-use client configuration snippets matching the README.
+
 ## Requirements
 
 ### Requirement: Landing page served at root path
