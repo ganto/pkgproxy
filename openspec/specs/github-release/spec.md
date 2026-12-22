@@ -1,3 +1,7 @@
+## Purpose
+
+Define the release process: a maintained Keep a Changelog CHANGELOG.md, GitHub Releases created on version tags, and versioned container images published per release.
+
 ## Requirements
 
 ### Requirement: CHANGELOG.md is maintained following Keep a Changelog 1.1.0

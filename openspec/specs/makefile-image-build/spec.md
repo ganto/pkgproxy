@@ -1,3 +1,7 @@
+## Purpose
+
+Build container images through consistent Makefile targets and variables that wrap ko, so local and CI image builds behave the same.
+
 ## Requirements
 
 ### Requirement: Makefile variables use consistent naming
@@ -6,6 +10,11 @@ The existing Makefile variables `COMMIT` and `DATE` SHALL be renamed to `REVISIO
 - `BUILD_DATE` SHALL use `date -u +%Y-%m-%dT%H:%M:%SZ` (unchanged format)
 - The `LDFLAGS` definition SHALL be updated to reference `$(REVISION)` and `$(BUILD_DATE)`
 - All existing targets that reference these variables (`ci-build`, and any others) SHALL continue to work with the renamed variables
+
+#### Scenario: Build metadata uses the renamed variables
+- **WHEN** a developer runs `make build` in a git checkout
+- **THEN** `LDFLAGS` SHALL inject the full 40-character `git rev-parse HEAD` SHA from `$(REVISION)` and the UTC timestamp from `$(BUILD_DATE)`
+- **AND** the Makefile SHALL no longer define `COMMIT` or `DATE`
 
 ### Requirement: ko build is invoked via Makefile target
 The Makefile SHALL provide an `image-build` target that encapsulates the full `ko build --bare` invocation with all `--image-label` and `--image-annotation` flags, sorted alphabetically by annotation/label name. The target SHALL:

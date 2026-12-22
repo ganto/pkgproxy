@@ -1,3 +1,7 @@
+## Purpose
+
+Define how pkgproxy determines the directory where cached package files are stored, so operators can relocate the cache via CLI flag or environment variable.
+
 ## Requirements
 
 ### Requirement: Cache directory is resolved from flag, then env var, then default

@@ -1,4 +1,8 @@
-## ADDED Requirements
+## Purpose
+
+Stream upstream responses to the client and to disk at the same time, so large packages are cached without buffering in memory and failed or partial downloads never enter the cache.
+
+## Requirements
 
 ### Requirement: FileCache provides temp file creation for streaming writes
 

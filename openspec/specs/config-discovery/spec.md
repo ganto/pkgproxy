@@ -1,4 +1,8 @@
-## MODIFIED Requirements
+## Purpose
+
+Define how pkgproxy locates its repository configuration file through an ordered lookup, so it starts predictably and reports clearly when no config is found.
+
+## Requirements
 
 ### Requirement: Repository configuration is discovered via an ordered lookup
 When neither the `--config`/`-c` flag nor the `PKGPROXY_CONFIG` environment variable is set, the CLI SHALL resolve the repository configuration file by trying the following paths in order and using the first one that exists as a regular readable file:

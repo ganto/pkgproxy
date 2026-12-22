@@ -1,3 +1,7 @@
+## Purpose
+
+Provide an end-to-end test framework that runs real package managers in containers against a locally built pkgproxy, verifying that packages install through the proxy.
+
 ## Requirements
 
 ### Requirement: E2e test framework with container runtime

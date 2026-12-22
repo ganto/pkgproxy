@@ -1,3 +1,7 @@
+## Purpose
+
+Embed standard OCI labels (version, revision, source, creation date and more) into container images at build time for provenance and discoverability.
+
 ## Requirements
 
 ### Requirement: OCI image labels are embedded at build time
