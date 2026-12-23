@@ -17,4 +17,4 @@
 ## 3. Integration checks
 
 - [x] 3.1 Run `make ci-check` and confirm lint, govulncheck and tests pass
-- [ ] 3.2 Run `make e2e`, or the `e2e.yaml` GitHub workflow if no container runtime is available, and confirm all distros pass. The distro tests use real mirrors, so they check for regressions; truncation itself is covered by 1.1 and 2.1
+- [x] 3.2 Run `make e2e`, or the `e2e.yaml` GitHub workflow if no container runtime is available, and confirm all distros pass. The distro tests use real mirrors, so they check for regressions; truncation itself is covered by 1.1 and 2.1
