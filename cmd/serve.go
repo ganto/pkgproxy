@@ -176,32 +176,42 @@ func newEchoApp(cacheBasePath string, config *pkgproxy.RepoConfig, publicAddr st
 	app.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c *echo.Context) error {
 			start := time.Now()
+			aborted := true
+			// Deferred, because an aborted response unwinds this function with a panic.
+			defer func() {
+				resp, _ := echo.UnwrapResponse(c.Response())
+				status := 0
+				if resp != nil {
+					status = resp.Status
+				}
+				logFn := slog.Info
+				if aborted || status >= 500 {
+					logFn = slog.Error
+				} else if status >= 400 {
+					logFn = slog.Warn
+				}
+				attrs := []any{
+					"request_id", c.Response().Header().Get(echo.HeaderXRequestID),
+					"method", c.Request().Method,
+					"uri", c.Request().RequestURI,
+					"status", status,
+					"latency", time.Since(start).String(),
+					"remote_ip", c.RealIP(),
+				}
+				if aborted {
+					attrs = append(attrs, "aborted", true)
+				}
+				logFn("client response", attrs...)
+			}()
+
 			err := next(c)
+			aborted = false
 			// Let Echo handle the error to ensure the status is set properly.
 			// However this will prevent any potential upstream middleware from
 			// receiving the error.
 			if err != nil {
 				app.HTTPErrorHandler(c, err)
 			}
-			resp, _ := echo.UnwrapResponse(c.Response())
-			status := 0
-			if resp != nil {
-				status = resp.Status
-			}
-			logFn := slog.Info
-			if status >= 500 {
-				logFn = slog.Error
-			} else if status >= 400 {
-				logFn = slog.Warn
-			}
-			logFn("client response",
-				"request_id", c.Response().Header().Get(echo.HeaderXRequestID),
-				"method", c.Request().Method,
-				"uri", c.Request().RequestURI,
-				"status", status,
-				"latency", time.Since(start).String(),
-				"remote_ip", c.RealIP(),
-			)
 			return nil
 		}
 	})
