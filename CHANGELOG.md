@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased](https://github.com/ganto/pkgproxy/commits/HEAD/)
 
+## [v0.3.2](https://github.com/ganto/pkgproxy/releases/tag/v0.3.2) - 2026-12-23
+
 ### Changed
 
 - Upgraded Echo web framework to v5.5.0
