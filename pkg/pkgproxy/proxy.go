@@ -3,6 +3,7 @@
 package pkgproxy
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -51,6 +52,9 @@ type (
 
 const httpMethodDelete = "DELETE"
 const jsonKeyMessage = "message"
+
+// Size of the buffer used to copy upstream response bodies, same as in io.Copy
+const copyBufferSize = 32 * 1024
 
 var (
 	// HTTP methods that are allowed for the cache
@@ -322,15 +326,45 @@ func (pp *pkgProxy) ForwardProxy(next echo.HandlerFunc) echo.HandlerFunc {
 			return echo.NewHTTPError(http.StatusBadGateway, "no mirror returned a response")
 		}
 
+		// Wait for the first body byte while an error response is still possible.
+		// io.EOF is a valid empty body.
+		upstreamBody := &errRecordingReader{r: rsp.Body}
+		body := bufio.NewReaderSize(upstreamBody, copyBufferSize)
+		if _, err := body.Peek(1); err != nil && !errors.Is(err, io.EOF) {
+			return echo.NewHTTPError(http.StatusBadGateway, fmt.Sprintf("reading upstream response failed: %v", err)).Wrap(err)
+		}
+
 		// copy response to client
 		for name, value := range filterHeaders(rsp.Header, allowedResponseHeaders) {
 			clientRespW.Header()[name] = value
 		}
 		clientRespW.WriteHeader(rsp.StatusCode)
-		_, _ = io.Copy(clientRespW, rsp.Body)
+		// Errors writing to the client are ignored, only a failed upstream read matters.
+		_, _ = io.Copy(clientRespW, body)
+		if upstreamBody.err != nil {
+			slog.Error("upstream response body failed", "request_id", requestID(c), "uri", clientReq.RequestURI, "error", upstreamBody.err)
+			// Break the client connection, so the truncated body is not mistaken for
+			// a complete one. This also skips the commit in the Cache middleware.
+			panic(http.ErrAbortHandler)
+		}
 
 		return nil
 	}
+}
+
+// errRecordingReader remembers the first error other than io.EOF returned by r,
+// to tell upstream read errors from client write errors after an io.Copy.
+type errRecordingReader struct {
+	r   io.Reader
+	err error
+}
+
+func (r *errRecordingReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && r.err == nil {
+		r.err = err
+	}
+	return n, err
 }
 
 // tryMirrors iterates the mirrors for repo in order, following up to maxRedirects

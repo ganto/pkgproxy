@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Reject repository requests that carry a body, cached or not, to prevent memory exhaustion
+- Fail truncated upstream downloads instead of caching and serving them as complete files
 
 ## [v0.3.1](https://github.com/ganto/pkgproxy/releases/tag/v0.3.1) - 2026-11-13
 

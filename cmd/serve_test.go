@@ -3,6 +3,10 @@
 package cmd
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -11,6 +15,7 @@ import (
 	"github.com/ganto/pkgproxy/pkg/pkgproxy"
 	echo "github.com/labstack/echo/v5"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestResolveListenHost(t *testing.T) {
@@ -419,4 +424,63 @@ func TestNewEchoAppLandingMethods(t *testing.T) {
 	assert.Equal(t, 0, headRec.Body.Len())
 	assert.Contains(t, headRec.Header().Get("Content-Type"), "text/html")
 	assert.Equal(t, strconv.Itoa(getRec.Body.Len()), headRec.Header().Get("Content-Length"))
+}
+
+func TestNewEchoAppLogsClientResponse(t *testing.T) {
+	for _, aborted := range []bool{false, true} {
+		t.Run("aborted="+strconv.FormatBool(aborted), func(t *testing.T) {
+			var logs bytes.Buffer
+			defaultLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			defer slog.SetDefault(defaultLogger)
+
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, "partial")
+				_ = http.NewResponseController(w).Flush()
+				if aborted {
+					panic(http.ErrAbortHandler)
+				}
+			}))
+			defer upstream.Close()
+			config := &pkgproxy.RepoConfig{
+				Repositories: map[string]pkgproxy.Repository{
+					"testrepo": {CacheSuffixes: []string{".rpm"}, Mirrors: []string{upstream.URL + "/"}},
+				},
+			}
+			proxy := httptest.NewServer(newEchoApp(t.TempDir(), config, "localhost:8080", echo.ExtractIPDirect()))
+			defer proxy.Close()
+
+			rsp, err := http.Get(proxy.URL + "/testrepo/package.rpm")
+			if err == nil {
+				_, err = io.ReadAll(rsp.Body)
+				_ = rsp.Body.Close()
+			}
+			assert.Equal(t, aborted, err != nil, "client error: %v", err)
+			proxy.Close() // wait for the handler to finish
+
+			lines := map[string][]map[string]any{}
+			for decoder := json.NewDecoder(&logs); decoder.More(); {
+				var line map[string]any
+				require.NoError(t, decoder.Decode(&line))
+				msg := line["msg"].(string)
+				lines[msg] = append(lines[msg], line)
+			}
+			require.Len(t, lines["client response"], 1)
+			response := lines["client response"][0]
+			if !aborted {
+				assert.Equal(t, "INFO", response["level"])
+				assert.NotContains(t, response, "aborted")
+				return
+			}
+			assert.Equal(t, "ERROR", response["level"])
+			assert.Equal(t, true, response["aborted"])
+
+			require.Len(t, lines["upstream response body failed"], 1)
+			failure := lines["upstream response body failed"][0]
+			assert.NotEmpty(t, failure["request_id"])
+			assert.Equal(t, response["request_id"], failure["request_id"])
+			assert.Equal(t, "/testrepo/package.rpm", failure["uri"])
+			assert.NotEmpty(t, failure["error"])
+		})
+	}
 }

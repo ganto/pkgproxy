@@ -3,10 +3,13 @@
 package pkgproxy
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -782,19 +785,21 @@ func TestCacheConnectionErrorNoTempFile(t *testing.T) {
 	}
 }
 
-func TestCacheContentLengthMismatchRejectsCommit(t *testing.T) {
-	// Upstream claims Content-Length: 100 but only sends 5 bytes
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Length", "100")
-		// Bypass Go's automatic Content-Length by hijacking
-		// Actually, just write less — Go's httptest won't enforce CL on server side
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, "short")
-	}))
-	defer upstream.Close()
+type roundTripperFunc func(*http.Request) (*http.Response, error)
 
-	pp, cacheDir := newTestProxy(t, []string{upstream.URL + "/"})
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCacheContentLengthMismatchRejectsCommit(t *testing.T) {
+	// The default transport reports a short body as a read error. Use a custom
+	// one whose body ends cleanly to reach the check in Cache.
+	pp, cacheDir := newTestProxy(t, []string{"http://upstream.invalid/"})
+	pp.(*pkgProxy).transport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Length": {"100"}},
+			Body:       io.NopCloser(strings.NewReader("short")),
+		}, nil
+	})
 	app := newTestApp(pp)
 
 	req := httptest.NewRequest(http.MethodGet, "/testrepo/path/package.rpm", nil)
@@ -802,11 +807,7 @@ func TestCacheContentLengthMismatchRejectsCommit(t *testing.T) {
 	app.ServeHTTP(rec, req)
 
 	assert.Equal(t, http.StatusOK, rec.Code)
-
-	// File should NOT be cached due to Content-Length mismatch
-	cachedPath := filepath.Join(cacheDir, "testrepo", "path", "package.rpm")
-	_, err := os.Stat(cachedPath)
-	assert.True(t, os.IsNotExist(err))
+	assert.Empty(t, cachedFiles(t, cacheDir))
 }
 
 func TestCacheMissingContentLengthSkipsValidation(t *testing.T) {
@@ -1228,4 +1229,218 @@ func TestForwardProxyRedirectHTTPSDowngradeRejected(t *testing.T) {
 	assert.Equal(t, http.StatusBadGateway, rec.Code)
 	assert.EqualValues(t, 1, tlsHits.Load())
 	assert.EqualValues(t, 0, plainHits.Load(), "downgrade target must never be requested")
+}
+
+// --- Upstream body failure tests ---
+
+// newProxyServer serves the test app over TCP, so aborted responses reach a real client.
+func newProxyServer(t *testing.T, upstreamURL string) (*httptest.Server, string) {
+	t.Helper()
+	pp, cacheDir := newTestProxy(t, []string{upstreamURL + "/"})
+	proxy := httptest.NewServer(newTestApp(pp))
+	t.Cleanup(proxy.Close)
+	return proxy, cacheDir
+}
+
+// fetch requests url without an implicit Accept-Encoding header and returns
+// the response with its body, or the error of the request or the body read.
+func fetch(t *testing.T, method, url string) (*http.Response, string, error) {
+	t.Helper()
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true, DisableKeepAlives: true}}
+	req, err := http.NewRequest(method, url, nil)
+	require.NoError(t, err)
+	rsp, err := client.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer rsp.Body.Close()
+	body, err := io.ReadAll(rsp.Body)
+	return rsp, string(body), err
+}
+
+// cachedFiles returns all files below cacheDir, including temp files.
+func cachedFiles(t *testing.T, cacheDir string) []string {
+	t.Helper()
+	var files []string
+	require.NoError(t, filepath.WalkDir(cacheDir, func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			files = append(files, path)
+		}
+		return err
+	}))
+	return files
+}
+
+func TestTruncatedUpstreamBodyAbortsClient(t *testing.T) {
+	tests := []struct {
+		name          string
+		path          string
+		contentLength string
+		gzip          bool
+	}{
+		{name: "cacheable without Content-Length", path: "/testrepo/package.rpm"},
+		{name: "non-cacheable without Content-Length", path: "/testrepo/repomd.xml"},
+		{name: "cacheable with Content-Length", path: "/testrepo/package.rpm", contentLength: "100"},
+		{name: "cacheable gzip-encoded", path: "/testrepo/package.rpm", contentLength: "100", gzip: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tt.contentLength != "" {
+					w.Header().Set("Content-Length", tt.contentLength)
+				}
+				if tt.gzip {
+					assert.Equal(t, "gzip", r.Header.Get("Accept-Encoding"))
+					w.Header().Set("Content-Encoding", "gzip")
+					gz := gzip.NewWriter(w)
+					_, _ = gz.Write([]byte("partial"))
+					_ = gz.Flush()
+				} else {
+					_, _ = io.WriteString(w, "partial")
+				}
+				_ = http.NewResponseController(w).Flush()
+				panic(http.ErrAbortHandler)
+			}))
+			defer upstream.Close()
+			proxy, cacheDir := newProxyServer(t, upstream.URL)
+
+			_, _, err := fetch(t, http.MethodGet, proxy.URL+tt.path)
+			assert.Error(t, err)
+			proxy.Close() // wait for the handler to finish
+			assert.Empty(t, cachedFiles(t, cacheDir))
+		})
+	}
+}
+
+func TestUpstreamBodyFailureBeforeFirstByteReturns502(t *testing.T) {
+	for _, contentLength := range []string{"", "100"} {
+		t.Run("Content-Length "+contentLength, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Etag", `"upstream"`)
+				if contentLength != "" {
+					w.Header().Set("Content-Length", contentLength)
+				}
+				w.WriteHeader(http.StatusOK)
+				_ = http.NewResponseController(w).Flush()
+				panic(http.ErrAbortHandler)
+			}))
+			defer upstream.Close()
+			proxy, cacheDir := newProxyServer(t, upstream.URL)
+
+			rsp, body, err := fetch(t, http.MethodGet, proxy.URL+"/testrepo/package.rpm")
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusBadGateway, rsp.StatusCode)
+			assert.Contains(t, body, "upstream")
+			assert.Empty(t, rsp.Header.Get("Etag"))
+			proxy.Close()
+			assert.Empty(t, cachedFiles(t, cacheDir))
+		})
+	}
+}
+
+func TestEmptyUpstreamBody(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	proxy, _ := newProxyServer(t, upstream.URL)
+
+	rsp, body, err := fetch(t, http.MethodGet, proxy.URL+"/testrepo/package.rpm")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, rsp.StatusCode)
+	assert.Empty(t, body)
+}
+
+func TestHeadKeepsContentLength(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100")
+	}))
+	defer upstream.Close()
+	proxy, _ := newProxyServer(t, upstream.URL)
+
+	rsp, _, err := fetch(t, http.MethodHead, proxy.URL+"/testrepo/package.rpm")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, rsp.StatusCode)
+	assert.Equal(t, "100", rsp.Header.Get("Content-Length"))
+}
+
+func TestClientDisconnectIsNotAnUpstreamFailure(t *testing.T) {
+	// Large enough that the proxy cannot buffer it and notices the disconnect
+	rest := strings.Repeat("x", 16<<20)
+
+	for _, tt := range []struct {
+		name   string
+		file   string
+		cached bool
+	}{
+		{name: "cacheable", file: "package.rpm", cached: true},
+		{name: "non-cacheable", file: "repomd.xml"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			defaultLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			defer slog.SetDefault(defaultLogger)
+
+			requested := make(chan struct{})
+			disconnected := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				close(requested)
+				_, _ = io.WriteString(w, "start")
+				_ = http.NewResponseController(w).Flush()
+				<-disconnected
+				_, _ = io.WriteString(w, rest)
+			}))
+			defer upstream.Close()
+			proxy, cacheDir := newProxyServer(t, upstream.URL)
+
+			// A raw connection, because the proxy buffers "start" and would not
+			// send response headers to an http.Client before more data arrives.
+			conn, err := net.Dial("tcp", proxy.Listener.Addr().String())
+			require.NoError(t, err)
+			_, err = fmt.Fprintf(conn, "GET /testrepo/%s HTTP/1.1\r\nHost: proxy\r\n\r\n", tt.file)
+			require.NoError(t, err)
+			<-requested
+			require.NoError(t, conn.Close())
+			close(disconnected)
+
+			proxy.Close() // wait for the handler to finish
+			assert.Contains(t, logs.String(), "upstream response")
+			assert.NotContains(t, logs.String(), "upstream response body failed")
+			if tt.cached {
+				data, err := os.ReadFile(filepath.Join(cacheDir, "testrepo", tt.file))
+				require.NoError(t, err)
+				assert.True(t, "start"+rest == string(data), "cached file is incomplete")
+			} else {
+				assert.Empty(t, cachedFiles(t, cacheDir))
+			}
+		})
+	}
+}
+
+func TestDownloadAfterTruncatedOne(t *testing.T) {
+	var requests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "partial")
+		_ = http.NewResponseController(w).Flush()
+		if requests.Add(1) == 1 {
+			panic(http.ErrAbortHandler)
+		}
+		_, _ = io.WriteString(w, " and complete")
+	}))
+	defer upstream.Close()
+	proxy, cacheDir := newProxyServer(t, upstream.URL)
+
+	_, _, err := fetch(t, http.MethodGet, proxy.URL+"/testrepo/package.rpm")
+	require.Error(t, err)
+
+	rsp, body, err := fetch(t, http.MethodGet, proxy.URL+"/testrepo/package.rpm")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, rsp.StatusCode)
+	assert.Equal(t, "partial and complete", body)
+
+	proxy.Close()
+	data, err := os.ReadFile(filepath.Join(cacheDir, "testrepo", "package.rpm"))
+	require.NoError(t, err)
+	assert.Equal(t, "partial and complete", string(data))
 }

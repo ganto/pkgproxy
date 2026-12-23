@@ -27,7 +27,14 @@ Mirrors are tried in order. Per mirror, up to `retries` attempts are made (defau
 
 ## Cache Write Path
 
-When a file is a cache candidate and not yet cached, the `http.ResponseWriter` is replaced with a tee-writer that streams the response body to the client and to a temp file in the cache directory at the same time, so large packages are never held in memory. Once the response completes successfully, the temp file is committed atomically (see `FileCache`); its mtime is set to the upstream `Last-Modified` header value if present. An upstream failure or a truncated transfer leaves the temp file uncommitted and it is discarded. A client disconnect does not abort the upstream fetch, so the file is still cached. Cache writes never break the client response: disk errors are logged and absorbed, and the client still receives whatever the upstream sent.
+When a file is a cache candidate and not yet cached, the `http.ResponseWriter` is replaced with a tee-writer that streams the response body to the client and to a temp file in the cache directory at the same time, so large packages are never held in memory. Once the response completes successfully, the temp file is committed atomically (see `FileCache`); its mtime is set to the upstream `Last-Modified` header value if present. The temp file is only committed if the upstream body was read to its end; otherwise it is discarded. A client disconnect does not abort the upstream fetch, so the file is still cached. Cache writes never break the client response: disk errors are logged and absorbed, and the client still receives whatever the upstream sent.
+
+If reading the upstream body fails, clients must not mistake the result for a complete file. This applies to cached and non-cached paths:
+
+- Before the first body byte, the client receives a 502. For this, `ForwardProxy` holds back the response headers until the first body byte arrives.
+- After the first body byte, `ForwardProxy` logs the read error and aborts the client connection by panicking with `http.ErrAbortHandler`, which also skips the cache commit. The "client response" log line is then written at error level with `aborted=true`.
+
+A response with neither `Content-Length` nor chunked encoding ends when the upstream closes the connection. If the upstream closes it cleanly but too early, the truncation cannot be detected and the file is cached.
 
 ## Header Filtering
 
